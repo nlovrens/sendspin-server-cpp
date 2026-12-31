@@ -1,25 +1,26 @@
 name: ESP32 Sendspin Build Test
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
-
     container:
       image: espressif/idf:v5.5.5
-
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-
       - name: Compile for ESP32
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
           idf.py -C tests/esp_idf set-target esp32
           idf.py -C tests/esp_idf build
+          idf.py -C tests/esp_idf merge-bin
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: tv-sendspin-stage1
+          path: tests/esp_idf/build/merged-binary.bin
+          if-no-files-found: error
