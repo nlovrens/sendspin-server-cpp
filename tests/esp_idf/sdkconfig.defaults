@@ -8,3 +8,12 @@ CONFIG_LWIP_MAX_SOCKETS=32
 # src/esp/listener_esp.cpp's TCP check: httpd's sessions and backlog and the dials in their
 # handshake, with room for activated dialed connections; ESP-IDF's default of 16 fails it
 CONFIG_LWIP_MAX_ACTIVE_TCP=32
+
+# Original ESP32-CAM with PSRAM and assumed 4 MB flash.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_40M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
