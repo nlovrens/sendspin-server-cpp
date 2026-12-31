@@ -5,6 +5,9 @@
 #include <optional>
 #include <vector>
 #include "driver/uart.h"
+#include "driver/i2s_std.h"
+#include <exception>
+#include <cstdlib>
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_netif.h"
@@ -15,7 +18,8 @@
 #include "nvs_flash.h"
 
 using namespace sendspin::server;
-static constexpr const char* URL = "ws://192.168.0.49:8928/sendspin";
+static constexpr const char* LEFT_URL = "ws://192.168.0.49:8928/sendspin";
+static constexpr const char* RIGHT_URL = "ws://192.168.0.44:8928/sendspin";
 static EventGroupHandle_t wifi_events;
 
 static std::string read_line() {
@@ -110,11 +114,171 @@ static void print_heap() {
            unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
 }
 
+// The WROOM is the I2S clock master. The CAM only receives clocks and PCM.
+static constexpr uint32_t SAMPLE_RATE = 48000;
+static constexpr size_t FRAMES_PER_READ = 480;  // 10 ms
+static constexpr size_t CHANNELS = 2;
+
+class I2sCapture {
+public:
+    i2s_chan_handle_t rx = nullptr;
+    bool enabled = false;
+
+    esp_err_t start() {
+        i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_SLAVE);
+        chan.dma_desc_num = 4;
+        chan.dma_frame_num = 240; // 5 ms per DMA buffer, 20 ms total capacity
+        esp_err_t err = i2s_new_channel(&chan, nullptr, &rx);
+        if (err != ESP_OK) return err;
+        i2s_std_config_t std_cfg{};
+        std_cfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE);
+        std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+        std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_16BIT;
+        std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+        std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+        std_cfg.gpio_cfg.bclk = GPIO_NUM_14;
+        std_cfg.gpio_cfg.ws = GPIO_NUM_15;
+        std_cfg.gpio_cfg.din = GPIO_NUM_13;
+        std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
+        err = i2s_channel_init_std_mode(rx, &std_cfg);
+        if (err != ESP_OK) return err;
+        err = i2s_channel_enable(rx);
+        enabled = (err == ESP_OK);
+        return err;
+    }
+    ~I2sCapture() {
+        if (enabled) i2s_channel_disable(rx);
+        if (rx) i2s_del_channel(rx);
+    }
+    I2sCapture() = default;
+    I2sCapture(const I2sCapture&) = delete;
+    I2sCapture& operator=(const I2sCapture&) = delete;
+};
+
+static void print_groups(SendspinServer& server) {
+    for (const auto& g : server.groups()) {
+        printf("GROUP: %s members=%u state=%d id=%llu\n",
+               g.name.c_str(), unsigned(g.client_ids.size()), int(g.playback_state),
+               static_cast<unsigned long long>(g.id.value));
+    }
+}
+
+// This runs in the command task rather than creating another task and its stack.
+// While streaming, only 'q' is accepted. No capture is replayed after a stall.
+static void stream_audio(SendspinServer& server) {
+    auto group = server.default_group();
+    if (!group) { puts("No default group."); return; }
+    bool has_member = false;
+    for (const auto& g : server.groups())
+        if (g.id == *group && !g.client_ids.empty()) has_member = true;
+    if (!has_member) { puts("No approved speaker in default group. Connect and approve first."); return; }
+
+    InputOptions options;
+    options.format = {SAMPLE_RATE, static_cast<uint8_t>(CHANNELS), SampleFormat::S16};
+    options.kind = InputKind::LIVE;
+    options.write_jitter_us = 20000; // 20 ms; not total latency
+    auto opened = server.open_input(*group, options);
+    printf("OPEN INPUT: %d\n", int(opened.result));
+    if (opened.result != OpenInputResult::OK || !opened.input) return;
+    auto& input = opened.input;
+
+    // Wait for attachment before enabling I2S, so no old audio accumulates in DMA.
+    for (int i = 0; i < 200 && input->state() == InputState::FULL; ++i)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (input->state() != InputState::OPEN) {
+        printf("Input not ready: %d\n", int(input->state()));
+        input->stop();
+        return;
+    }
+
+    I2sCapture capture;
+    auto err = capture.start();
+    if (err != ESP_OK) {
+        printf("I2S initialization failed: %s\n", esp_err_to_name(err));
+        input->stop();
+        return;
+    }
+    puts("AUDIO ON: 48000 Hz / 16-bit / stereo. Press q to stop.");
+    print_heap();
+
+    // Small static buffer keeps the stack small. No additional application FIFO.
+    static int16_t pcm[FRAMES_PER_READ * CHANNELS];
+    int64_t last_report = server.now_us();
+    int64_t last_capture = last_report;
+    bool active = false;
+    uint32_t frames_in = 0, frames_written = 0, frames_dropped = 0, timeouts = 0;
+    int peak[2] = {0, 0};
+
+    while (true) {
+        uint8_t c = 0;
+        bool quit = false;
+        while (uart_read_bytes(UART_NUM_0, &c, 1, 0) == 1) {
+            if (c == 'q' || c == 'Q') { quit = true; break; }
+        }
+        if (quit) break;
+        if (!(xEventGroupGetBits(wifi_events) & BIT0)) {
+            puts("WiFi lost; stopping audio.");
+            break;
+        }
+        const auto state = input->state();
+        if (state == InputState::STOP_LATCHED || state == InputState::CLOSED) {
+            printf("Server ended input: %d\n", int(state));
+            break;
+        }
+
+        size_t bytes = 0;
+        err = i2s_channel_read(capture.rx, pcm, sizeof(pcm), &bytes, 50);
+        if (err == ESP_ERR_TIMEOUT) ++timeouts;
+        else if (err != ESP_OK) {
+            printf("I2S read error: %s\n", esp_err_to_name(err));
+            break;
+        }
+        const size_t frames = bytes / (sizeof(int16_t) * CHANNELS);
+        const int64_t now = server.now_us();
+        if (frames && bytes % (sizeof(int16_t) * CHANNELS) == 0) {
+            last_capture = now;
+            active = true;
+            frames_in += frames;
+            for (size_t i = 0; i < frames * CHANNELS; ++i) {
+                int v = pcm[i];
+                if (v < 0) v = -v;
+                if (v > peak[i % CHANNELS]) peak[i % CHANNELS] = v;
+            }
+            const auto result = input->write(pcm, frames);
+            frames_written += result.frames;
+            frames_dropped += frames - result.frames; // refuse, never resend stale samples
+            if (result.state == InputState::STOP_LATCHED || result.state == InputState::CLOSED)
+                break;
+        } else if (active && now - last_capture > 500000) {
+            // The WROOM stops its clock when BT playback ends. Do not accumulate delay.
+            input->stop();
+            active = false;
+            puts("I2S clock/data absent: playback stopped; waiting for new samples.");
+        }
+        if (now - last_report >= 2000000) {
+            const unsigned rate = static_cast<unsigned>(
+                static_cast<uint64_t>(frames_in) * 1000000ULL / (now - last_report));
+            printf("AUDIO frames/s=%u in=%u written=%u dropped=%u peakL=%d peakR=%d "
+                   "timeouts=%u server_latency_ms=%lld\n",
+                   rate, unsigned(frames_in), unsigned(frames_written), unsigned(frames_dropped),
+                   peak[0], peak[1], unsigned(timeouts),
+                   static_cast<long long>(input->latency_us() / 1000));
+            print_heap();
+            last_report = now;
+            frames_in = frames_written = frames_dropped = timeouts = 0;
+            peak[0] = peak[1] = 0;
+        }
+    }
+    input->stop();
+    puts("AUDIO OFF. I2S released; back to command prompt.");
+}
+
 extern "C" void app_main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ESP_ERROR_CHECK(nvs_flash_init()); // Never erase existing NVS automatically.
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, nullptr, 0));
-    puts("\nTV Sendspin connection test. WiFi details are not echoed or saved.");
+    puts("\nTV Sendspin stage 2: live I2S. WiFi details are not echoed or saved.");
     std::string ssid, pass;
     do { puts("Enter WiFi SSID:"); ssid = read_line(); } while (ssid.size() > 32);
     do { puts("Enter WPA WiFi password:"); pass = read_line(); }
@@ -180,11 +344,36 @@ extern "C" void app_main() {
     if (result != StartResult::OK) return;
     printf("Server listening on %u\n", unsigned(server.listen_port()));
     print_heap();
-    puts("Commands: connect | clients | approve | pair | code <digits> | heap | stop");
+    const char* target = LEFT_URL;
+    puts("Commands: connect left | connect right | select left | select right");
+    puts("clients | groups | approve | pair | code <digits> | audio | volume 0-100 | heap | stop");
     while (true) {
         auto cmd = read_line();
-        if (cmd == "connect") {
-            printf("Dial accepted: %d\n", server.connect_url(URL));
+        if (cmd == "connect" || cmd == "connect left" || cmd == "connect right") {
+            if (cmd == "connect left") target = LEFT_URL;
+            if (cmd == "connect right") target = RIGHT_URL;
+            printf("Dial %s accepted: %d\n", target, server.connect_url(target));
+        } else if (cmd == "select left" || cmd == "select right") {
+            target = cmd == "select left" ? LEFT_URL : RIGHT_URL;
+            printf("Selected: %s\n", target);
+        } else if (cmd == "groups") {
+            print_groups(server);
+        } else if (cmd == "audio") {
+            try {
+                stream_audio(server);
+            } catch (const std::exception& e) {
+                printf("Audio error: %s\n", e.what());
+            }
+        } else if (cmd.rfind("volume ", 0) == 0) {
+            char* end = nullptr;
+            const char* start = cmd.c_str() + 7;
+            long value = std::strtol(start, &end, 10);
+            auto group = server.default_group();
+            if (end == start || *end != '\0' || value < 0 || value > 100 || !group)
+                puts("Use volume 0-100.");
+            else
+                printf("Volume request accepted: %d\n",
+                       server.set_group_volume(*group, static_cast<uint32_t>(value)));
         } else if (cmd == "clients") {
             for (const auto& c : server.clients())
                 printf("%s %s %s connected=%d paired=%d\n", c.name.c_str(),
@@ -199,7 +388,7 @@ extern "C" void app_main() {
             auto clients = server.clients();
             std::optional<ClientInfo> selected;
             for (const auto& c : clients)
-                if (c.connected && !c.accepted && c.url == URL) { selected = c; break; }
+                if (c.connected && !c.accepted && c.url == target) { selected = c; break; }
             if (!selected) { puts("No connected target speaker."); continue; }
             bool ok = false;
             if (cmd == "approve")
