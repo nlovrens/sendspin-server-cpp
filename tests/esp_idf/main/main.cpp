@@ -141,11 +141,25 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     xEventGroupWaitBits(wifi_events, BIT0, pdFALSE, pdTRUE, portMAX_DELAY);
 
+    puts("STEP 1: WiFi initialization complete");
+    print_heap();
+    printf("Stack remaining: %u bytes\n",
+           unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+
+    puts("STEP 2: Opening NVS");
     nvs_handle_t nvs;
     ESP_ERROR_CHECK(nvs_open("tv_sendspin", NVS_READWRITE, &nvs));
+
+    puts("STEP 3: Creating persistence provider");
     Store store(nvs);
+
+    puts("STEP 4: Creating listener");
     Listener listener;
+
+    puts("STEP 5: Creating Sendspin server");
     SendspinServer server;
+
+    puts("STEP 6: Creating server configuration");
     ServerConfig config;
     config.name = "TV Sendspin Test";
     config.browse = false;
@@ -156,6 +170,7 @@ extern "C" void app_main() {
         printf("SENDSPIN %d: %.*s\n", int(level), int(line.size()), line.data());
     };
     print_heap();
+    puts("STEP 7: Starting Sendspin server");
     auto result = server.start(config, &store, &listener);
     printf("START RESULT: %d\n", int(result));
     if (result != StartResult::OK) return;
