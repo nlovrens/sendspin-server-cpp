@@ -1471,6 +1471,16 @@ std::string build_stream_start(int64_t transmitted_us, const StreamStart& start)
         player["sample_rate"] = start.player->sample_rate;
         player["channels"] = start.player->channels;
         player["bit_depth"] = start.player->bit_depth;
+        const auto codec = to_wire(start.player->codec);
+        
+        std::printf(
+            "STREAM FORMAT: codec=%.*s rate=%u "
+            "channels=%u bits=%u\n",
+            (int) codec.size(), codec.data(),
+            (unsigned) start.player->sample_rate,
+            (unsigned) start.player->channels,
+            (unsigned) start.player->bit_depth
+        );
         if (start.codec_header) {
             player["codec_header"] = *start.codec_header;
         }
