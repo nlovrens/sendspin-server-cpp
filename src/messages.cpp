@@ -27,6 +27,7 @@
 #include <cstring>
 #include <new>
 #include <utility>
+#include <cstdio>
 
 namespace sendspin::server {
 
@@ -468,6 +469,13 @@ std::optional<PlayerState> parse_player_state(JsonVariantConst object) {
     state.output_delay_ms = *output_delay;
     state.required_lead_time_ms = *lead;
     state.min_buffer_ms = *min_buffer;
+    std::printf(
+        "PLAYER TIMING: min_buffer=%lu ms "
+        "required_lead=%lu ms output_delay=%lu ms\n",
+        (unsigned long) state.min_buffer_ms,
+        (unsigned long) state.required_lead_time_ms,
+        (unsigned long) state.output_delay_ms
+    );
     state.supported_commands = *commands;
 
     const JsonVariantConst volume = object["volume"];
